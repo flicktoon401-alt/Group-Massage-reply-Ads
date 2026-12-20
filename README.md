@@ -31,6 +31,15 @@ Logs mein `Userbot started` dekho. Telegram Saved Messages mein `/ping` bhejo. P
 /replystatus
 ```
 
+## Ads aur auto-reply ka shared cooldown
+
+Har group mein do sends ke beech kam se kam **30 seconds** ka gap rahega. Scheduled ad, auto-reply aur `/test` teeno yahi timer use karte hain. Agar 12:00:00 par ad gaya aur 12:00:05 par kisi ne message kiya, toh uska reply 12:00:30 ya uske baad jayega. Agar reply 12:00:30 par gaya toh agla ad 12:01:00 se pehle nahi jayega. Doosre groups ke timers alag hain.
+
+- `/setreplyinterval 60` se ek hi group ke do auto-replies mein kam se kam 60 seconds ka gap rahega. Is beech ad shared 30-second gap ke baad ja sakta hai.
+- `/setinterval 300` scheduled ads ka interval hai. Agar pehle 30 se kam set tha toh ab kam se kam 30 seconds lagenge. Busy group mein actual wait lamba ho sakta hai.
+- Default reply interval 30 seconds hai. Purane setup par custom value save karne ke liye updated [upgrade.sql](upgrade.sql) ek baar Supabase SQL Editor mein run karo. Purani settings aur round progress safe rahengi.
+- Bot start hone par pehle 30 seconds group sends rukte hain. Saved Messages commands chalti rahengi. Pending messages memory mein hain, isliye restart ya disconnect mein miss ho sakte hain. Telegram ka FloodWait ya slow mode wait ko aur badha sakta hai.
+
 ## Commands
 
 | Command | Kaam |
@@ -38,6 +47,8 @@ Logs mein `Userbot started` dekho. Telegram Saved Messages mein `/ping` bhejo. P
 | `/addreplygroup @group` | Joined group add karo. Private group ke liye numeric ID jaise `-1001234567890` use karo. Max 5 groups. |
 | `/replygroups` | Group numbers, IDs aur round progress dekho. |
 | `/setreply Apna message` | Sab selected groups ka reply set ya change karo. |
+| `/setreplyinterval 30` | Auto-reply gap seconds mein set karo. Minimum 30. |
+| `/setinterval 300` | Scheduled ad gap seconds mein set karo. Minimum 30. |
 | `/replyon` | Auto-reply chalu karo. Shuru mein OFF hai. |
 | `/replyoff` | Auto-reply roko. Current progress save rahegi. |
 | `/replystatus` | Reply text, ON/OFF aur round progress dekho. |

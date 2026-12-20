@@ -17,7 +17,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.client.get_me.return_value = SimpleNamespace(id=1)
         self.enterContext(patch.object(bot, "client", self.client, create=True))
         self.enterContext(patch.object(bot, "telegram_ready", False))
-        self.enterContext(patch.object(bot, "next_send", 0.0))
+        self.enterContext(patch.multiple(bot, next_send={}, group_senders={}, startup_ready_at=0, flood_until=0))
 
     async def test_ping_does_not_need_supabase(self):
         event = SimpleNamespace(raw_text="/ping", reply=AsyncMock())
@@ -130,16 +130,12 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             sleep.assert_awaited_once_with(91)
 
     async def test_no_immediate_resend(self):
-        settings = dict(group_target="@example", enabled=True, message="test", interval_seconds=120)
-        with patch.object(bot, "get_settings", return_value=settings):
-            self.client.send_message.side_effect = asyncio.CancelledError
-            with self.assertRaises(asyncio.CancelledError):
-                await bot.sender_loop()
-            with patch.object(asyncio, "sleep", side_effect=asyncio.CancelledError) as sleep:
-                with self.assertRaises(asyncio.CancelledError):
-                    await bot.sender_loop()
-                self.assertGreater(sleep.call_args.args[0], 115)
-            self.client.send_message.assert_awaited_once()
+        self.client.get_entity.return_value = bot.Chat(21, "Test", None, 10, None, 1)
+        self.client.send_message.side_effect = asyncio.CancelledError
+        with self.assertRaises(asyncio.CancelledError):
+            await bot.scheduled_post("@example", "test", {}, 120, bot.post_generation)
+        self.assertGreater(bot.next_send["@example"] - bot.clock(), 115)
+        self.client.send_message.assert_awaited_once()
 
     async def test_real_telethon_handler_registration(self):
         async def check():
@@ -162,7 +158,16 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
             return copy.deepcopy(self.db)
         async def save(**fields):
             self.db.update(copy.deepcopy(fields))
+        self.now = 1000.0
+        self.waits = []
+        async def advance(seconds):
+            self.waits.append(seconds)
+            self.now += seconds
+        self.enterContext(patch.multiple(bot, clock=lambda: self.now, pause=advance,
+                                        group_senders={}, startup_ready_at=0, pending_replies=set(),
+                                        next_send={}, flood_until=0, post_generation=0, reply_generation=0))
         self.client = Mock()
+        self.client.send_message = AsyncMock()
         self.client.get_entity = AsyncMock(return_value=bot.Channel(42, "Test", None, None, megagroup=True))
         self.key = -1000000000042
         self.enterContext(patch.object(bot, "client", self.client, create=True))
@@ -331,3 +336,143 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
         event.get_sender.side_effect = stop
         await bot.auto_reply(event)
         event.reply.assert_not_awaited()
+
+    async def test_ad_then_reply_then_ad_same_group(self):
+        await self.setup_group()
+        await bot.scheduled_post('@ads', 'ad', {}, 30, bot.post_generation)
+        self.now += 7
+        reply = self.event(1, 1)
+        await bot.auto_reply(reply)
+        self.assertEqual(self.waits, [23])
+        self.now += 10
+        await bot.scheduled_post('@ads', 'ad', {}, 30, bot.post_generation)
+        self.assertEqual(self.waits, [23, 20])
+        self.assertEqual(self.client.send_message.await_count, 2)
+        reply.reply.assert_awaited_once()
+
+    async def test_concurrent_ad_and_reply(self):
+        await self.setup_group()
+        times = []
+        async def send(*args, **kwargs):
+            times.append(self.now)
+            await asyncio.sleep(0)
+        self.client.send_message.side_effect = send
+        event = self.event(1, 1)
+        event.reply.side_effect = send
+        await asyncio.gather(bot.auto_reply(event),
+                             bot.scheduled_post('@ads', 'ad', {}, 30, bot.post_generation))
+        self.assertEqual(times, [1000, 1030])
+
+    async def test_test_command_and_independent_groups(self):
+        await self.setup_group()
+        await bot.auto_reply(self.event(1, 1))
+        other = bot.Chat(5, "Second", None, 20, None, 1)
+        await bot.send_post(other, 'other', {})
+        self.assertEqual(self.waits, [])
+        with patch.object(bot, "GROUP_GAP", 0):
+            await self.command('/test')
+        self.assertEqual(self.waits, [30])
+
+    async def test_custom_reply_interval_persists_and_does_not_delay_ads(self):
+        await self.setup_group()
+        self.assertIn("minimum 30", await self.command("/setreplyinterval 15"))
+        self.assertIn("90 sec", await self.command("/setreplyinterval 90"))
+        bot.reply_config = None
+        self.assertIn("90 sec", await self.command("/replystatus"))
+        await bot.auto_reply(self.event(1, 1))
+        await bot.scheduled_post('@ads', 'ad', {}, 30, bot.post_generation)
+        self.assertEqual(self.now, 1030)
+        await bot.auto_reply(self.event(2, 2))
+        self.assertEqual(self.now, 1090)
+        self.assertEqual(self.group()["round"], 2)
+
+    async def test_stop_during_wait_cancels_reply(self):
+        await self.setup_group()
+        await bot.auto_reply(self.event(1, 1))
+        event = self.event(2, 2)
+        async def stop(seconds):
+            self.now += seconds
+            await self.command('/replyoff')
+        with patch.object(bot, "pause", stop):
+            await bot.auto_reply(event)
+        event.reply.assert_not_awaited()
+        self.assertEqual(self.group()['replied'], [1])
+        self.assertFalse(bot.pending_replies)
+
+    async def test_stop_during_wait_cancels_ad(self):
+        await self.setup_group()
+        await bot.auto_reply(self.event(1, 1))
+        async def stop(seconds):
+            self.now += seconds
+            await self.command('/off')
+        with patch.object(bot, "pause", stop):
+            await bot.scheduled_post('@ads', 'ad', {}, 30, bot.post_generation)
+        self.client.send_message.assert_not_awaited()
+        self.assertNotIn('@ads', bot.next_send)
+
+    async def test_slow_mode_retries_and_counts_only_once(self):
+        await self.setup_group()
+        event = self.event(1, 1)
+        event.reply.side_effect = [bot.SlowModeWaitError(request=None, capture=40), None]
+        await bot.auto_reply(event)
+        self.assertEqual(self.waits, [41])
+        self.assertEqual(event.reply.await_count, 2)
+        self.assertEqual(self.group()['replied'], [1])
+        await bot.auto_reply(self.event(2, 2))
+        self.assertEqual(self.waits, [41, 30])
+
+    async def test_reply_after_two_replies_does_not_ignore_new_round(self):
+        await self.setup_group()
+        for mid, user in enumerate((1,2,1), 1):
+            await bot.auto_reply(self.event(user,mid))
+        self.assertEqual(self.waits, [30,30])
+
+    async def test_custom_wait_does_not_hold_group_slot(self):
+        await self.setup_group()
+        await self.command('/setreplyinterval 120')
+        await bot.auto_reply(self.event(1, 1))
+        self.now += 30
+        async def wait(seconds):
+            if self.now == 1030:
+                await asyncio.wait_for(bot.scheduled_post('@ads','ad',{},30,bot.post_generation),1)
+                self.client.send_message.assert_awaited_once()
+            self.now += seconds
+        with patch.object(bot, "pause", wait):
+            await bot.auto_reply(self.event(2, 2))
+        self.assertEqual(self.now,1120)
+        self.assertEqual(self.group()['round'], 2)
+
+    async def test_scheduler_does_not_stall_second_group(self):
+        await self.setup_group()
+        self.db["group_target"] = "@one,@two"
+        self.client.get_entity.side_effect = [
+            bot.Channel(42, "Test", None, None, megagroup=True),
+            bot.Chat(5, "Second", None, 20, None, 1)]
+        await bot.auto_reply(self.event(1, 1))
+        waiting = asyncio.Event()
+        release = asyncio.Event()
+        sent = asyncio.Event()
+
+        async def hold(seconds):
+            waiting.set()
+            await release.wait()
+            self.now += seconds
+
+        async def record(*args, **kwargs):
+            sent.set()
+
+        self.client.send_message.side_effect = record
+        with patch.multiple(bot, pause=hold, GROUP_GAP=0):
+            task = asyncio.create_task(bot.sender_loop())
+            try:
+                await asyncio.wait_for(waiting.wait(), 1)
+                await asyncio.wait_for(sent.wait(), 1)
+                self.assertEqual(self.client.send_message.call_args.args[0].id, 5)
+                sent.clear()
+                release.set()
+                await asyncio.wait_for(sent.wait(), 1)
+                self.assertEqual(self.client.send_message.call_args.args[0].id, 42)
+                self.assertEqual(self.now, 1030)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)

@@ -8,7 +8,7 @@ import httpx
 from datetime import datetime, timedelta, timezone
 from telethon import TelegramClient, events, utils
 from telethon.sessions import StringSession
-from telethon.errors import FloodWaitError, UnauthorizedError, AuthKeyDuplicatedError
+from telethon.errors import SlowModeWaitError, FloodWaitError, UnauthorizedError, AuthKeyDuplicatedError
 from telethon.tl.functions import PingRequest
 from telethon.tl.types import Channel, Chat, InputNotifyPeer, InputPeerNotifySettings
 from telethon.tl.functions.channels import GetParticipantRequest, LeaveChannelRequest
@@ -20,7 +20,16 @@ SESSION_STRING = os.environ["SESSION_STRING"]
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SUPABASE_KEY = os.environ["SUPABASE_KEY"]  # service_role key
 
-MIN_INTERVAL = 10   # safety: isse kam allow nahi
+GROUP_COOLDOWN = 30
+MIN_INTERVAL = GROUP_COOLDOWN
+clock = time.monotonic
+pause = asyncio.sleep
+startup_ready_at = 0.0
+flood_until = 0.0
+group_senders = {}
+pending_replies = set()
+reply_generation = 0
+post_generation = 0
 MAX_GROUPS = 5      # max groups
 GROUP_GAP = 3       # ek group ke baad dusre group tak gap (seconds)
 LEAVE_BATCH = 10    # ek baar me max itne group/channel leave karega
@@ -73,7 +82,9 @@ def get_groups(settings):
 
 
 async def save_groups(groups):
+    global post_generation
     await update_settings(group_target=",".join(groups))
+    post_generation += 1
 
 
 def fmt_groups(groups):
@@ -132,18 +143,81 @@ async def prepare_message(message):
     return body, dict(parse_mode=None, formatting_entities=entities if premium else [])
 
 
+# A single FIFO send lock per marked Telegram ID, even if an ad uses @username.
+class GroupSender:
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.ready_at = startup_ready_at
+        self.last_reply = float("-inf")
+
+    async def send(self, action, valid=None, *, reply=False):
+        global flood_until
+        retries = 0
+        while True:
+            if valid is not None and not valid():
+                return False
+            if reply:
+                # Never reserve the shared slot during a longer reply-only interval.
+                remaining = self.last_reply + reply_config["reply_interval_seconds"] - clock()
+                if remaining > 0:
+                    await pause(min(remaining, GROUP_COOLDOWN))
+                    continue
+            async with self.lock:
+                delay = max(self.ready_at, flood_until) - clock()
+                if delay > 0:
+                    await pause(delay)
+                if valid is not None and not valid():
+                    return False
+                if clock() < flood_until:
+                    continue
+                if reply and clock() < self.last_reply + reply_config["reply_interval_seconds"]:
+                    continue
+                try:
+                    await action()
+                except SlowModeWaitError as exc:
+                    self.ready_at = clock() + exc.seconds + 1
+                    if retries:
+                        raise
+                    retries += 1
+                    log.info("Telegram slow mode: waiting %ds", exc.seconds + 1)
+                    continue
+                except FloodWaitError as exc:
+                    flood_until = max(flood_until, clock() + exc.seconds + 1)
+                    raise
+                except asyncio.CancelledError:
+                    # Telegram may have received an in-flight send before disconnect.
+                    self.ready_at = clock() + GROUP_COOLDOWN
+                    raise
+                self.ready_at = clock() + GROUP_COOLDOWN
+                if reply:
+                    self.last_reply = clock()
+                return True
+
+
+def group_sender(chat_id):
+    if chat_id not in group_senders:
+        group_senders[chat_id] = GroupSender()
+    return group_senders[chat_id]
+
+
+async def send_post(target, body, options, valid=None):
+    sender = group_sender(utils.get_peer_id(target))
+    return await sender.send(lambda: client.send_message(target, body, **options), valid)
+
+
 # Group auto-replies. Only commands in Saved Messages can change these settings.
 REPLY_HELP = (
     "Group auto-reply commands (Saved Messages)\n"
     "/addreplygroup @group  ya  -100...\n"
     "/replygroups\n/removereplygroup 1\n"
     "/setreply Apna reply yahan likho\n"
+    "/setreplyinterval 30 (minimum 30 sec)\n"
     "/replyon  /replyoff  /replystatus\n"
     "/replyreset 1  (group number se naya round)"
 )
 REPLY_COMMANDS = {
     "/addreplygroup", "/replygroups", "/removereplygroup", "/setreply",
-    "/replyon", "/replyoff", "/replystatus", "/replyreset", "/replyhelp",
+    "/replyon", "/replyoff", "/replystatus", "/replyreset", "/replyhelp", "/setreplyinterval",
 }
 reply_config = None
 reply_lock = asyncio.Lock()
@@ -161,6 +235,8 @@ async def load_replies():
             reply_retry_after = time.monotonic() + 60
             raise ValueError("Supabase SQL Editor mein upgrade.sql run karo.")
         reply_config = {k: settings[k] for k in ("reply_enabled", "reply_text", "reply_groups")}
+        reply_config["reply_interval_seconds"] = max(
+            GROUP_COOLDOWN, settings.get("reply_interval_seconds") or GROUP_COOLDOWN)
         reply_retry_after = 0.0
     return reply_config
 
@@ -219,6 +295,7 @@ def group_summary(groups):
 
 
 async def reply_command(cmd, event, arg):
+    global reply_generation
     if cmd == "/replyhelp":
         return REPLY_HELP
     if cmd == "/addreplygroup":
@@ -258,6 +335,16 @@ async def reply_command(cmd, event, arg):
             groups[key] = dict(g, target=g["replied"] or g["target"], replied=[], round=g["round"] + 1)
             await change_replies(reply_groups=groups)
             return "✅ Naya round shuru.\n" + group_summary(groups)
+        if cmd == "/setreplyinterval":
+            if not arg.isdecimal() or len(arg) > 9 or int(arg) < GROUP_COOLDOWN:
+                return f"Use /setreplyinterval 60 (minimum {GROUP_COOLDOWN} sec)"
+            try:
+                await change_replies(reply_interval_seconds=int(arg))
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 400 and "reply_interval_seconds" in exc.response.text:
+                    return "Custom interval ke liye Supabase mein updated upgrade.sql run karo."
+                raise
+            return f"✅ Auto-reply interval: {int(arg)} sec per group"
         if cmd == "/setreply":
             if not arg:
                 return "Use /setreply Apna reply yahan likho"
@@ -270,9 +357,10 @@ async def reply_command(cmd, event, arg):
             return "✅ Auto-reply ON. Har selected group mein ek user ko ek round mein ek reply."
         if cmd == "/replyoff":
             await change_replies(reply_enabled=False)
+            reply_generation += 1
             return "⏹ Auto-reply OFF. Round progress save hai."
         preview = decode_message(message)[0] or "(reply set nahi hai)"
-        return f"Auto-reply: {'ON' if enabled else 'OFF'}\n{preview[:1600]}\n\n" + group_summary(groups)
+        return f"Auto-reply: {'ON' if enabled else 'OFF'}\nReply interval: {config['reply_interval_seconds']} sec\nGroup cooldown: {GROUP_COOLDOWN} sec\n{preview[:1600]}\n\n" + group_summary(groups)
 
 
 def after_reply(group, user_id, message_id):
@@ -293,8 +381,13 @@ async def auto_reply(event):
             not event.sender_id or event.sender_id <= 0 or event.sender_id == ME_ID):
         return
     key = str(event.chat_id)
+    ticket = (key, event.sender_id)
+    if ticket in pending_replies:
+        return
     if time.monotonic() < max(reply_pause_until, reply_retry_after):
         return
+    generation = reply_generation
+    pending_replies.add(ticket)
     try:
         if reply_config is None:
             async with reply_lock:
@@ -303,10 +396,12 @@ async def auto_reply(event):
                 await load_replies()
         if not reply_config["reply_enabled"] or key not in reply_config["reply_groups"]:
             return
+        if event.sender_id in reply_config["reply_groups"][key]["replied"]:
+            return
         async with group_locks.setdefault(key, asyncio.Lock()):
             group = reply_config["reply_groups"].get(key)
             message = reply_config["reply_text"]
-            if (not group or not message or not reply_config["reply_enabled"]
+            if (generation != reply_generation or not group or not message or not reply_config["reply_enabled"]
                     or event.id <= group["last_id"] or event.sender_id in group["replied"]
                     or time.monotonic() < reply_pause_until):
                 return
@@ -314,12 +409,16 @@ async def auto_reply(event):
                 return
             body, options = await prepare_message(message)
             options.setdefault("parse_mode", None)
-            # Settings may have changed during Telegram lookups.
-            if (time.monotonic() < reply_pause_until or not reply_config["reply_enabled"]
-                    or reply_config["reply_text"] != message
-                    or reply_config["reply_groups"].get(key) is not group):
+
+            def still_enabled():
+                return (generation == reply_generation and reply_config["reply_enabled"]
+                        and reply_config["reply_text"] == message
+                        and reply_config["reply_groups"].get(key) is group)
+
+            sent = await group_sender(event.chat_id).send(
+                lambda: event.reply(body, link_preview=False, **options), still_enabled, reply=True)
+            if not sent:
                 return
-            await event.reply(body, link_preview=False, **options)
             async with reply_lock:
                 groups = reply_config["reply_groups"].copy()
                 if groups.get(key) is not group:
@@ -335,6 +434,8 @@ async def auto_reply(event):
         if reply_config is None:
             reply_retry_after = time.monotonic() + 60
         log.warning("Auto-reply error: %s", type(exc).__name__)
+    finally:
+        pending_replies.discard(ticket)
 
 
 # ---------- Commands: Telegram ke "Saved Messages" me bhejo ----------
@@ -358,6 +459,7 @@ async def commands(event):
 
 
 async def handle_command(event, text):
+    global post_generation
     parts = text.split(maxsplit=1)
     cmd = parts[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
@@ -415,6 +517,7 @@ async def handle_command(event, text):
 
     elif cmd == "/setmsg" and arg:
         await update_settings(message=encode_message(event, arg))
+        post_generation += 1
         await event.reply("Message set ✅")
 
     elif cmd == "/setinterval" and arg.isdigit():
@@ -428,6 +531,7 @@ async def handle_command(event, text):
 
     elif cmd == "/off":
         await update_settings(enabled=False)
+        post_generation += 1
         await event.reply("Sending OFF ⏹")
 
     elif cmd == "/status":
@@ -435,7 +539,8 @@ async def handle_command(event, text):
         groups = get_groups(s)
         await event.reply(
             f"enabled: {s.get('enabled')}\n"
-            f"interval: {s.get('interval_seconds')} sec\n"
+            f"interval: {max(s.get('interval_seconds') or 40, MIN_INTERVAL)} sec\n"
+            f"Group cooldown: {GROUP_COOLDOWN} sec\n"
             f"message: {decode_message(s.get('message') or '')[0]}\n"
             f"auto_mute: {s.get('auto_mute', True)}\n"
             f"auto_leave: {s.get('auto_leave', False)} "
@@ -459,7 +564,7 @@ async def handle_command(event, text):
         for g in groups:
             try:
                 target = await client.get_entity(parse_target(g))
-                await client.send_message(target, message, **options)
+                await send_post(target, message, options)
                 lines.append(f"✅ {g}: gaya")
             except FloodWaitError as e:
                 lines.append(f"⏳ {g}: FloodWait {e.seconds}s")
@@ -526,7 +631,7 @@ async def handle_command(event, text):
 
 # ---------- Sender loop ----------
 last_alert = {}
-next_send = 0.0
+next_send = {}
 
 
 async def alert(g, text):
@@ -541,42 +646,56 @@ async def alert(g, text):
         print("alert failed:", repr(e))
 
 
+async def scheduled_post(g, message, options, interval, generation):
+    global flood_until
+    # Reserve one slot until the send completes, including reconnect cancellation.
+    next_send[g] = clock() + interval
+    try:
+        target = await client.get_entity(parse_target(g))
+        sent = await send_post(target, message, options, lambda: generation == post_generation)
+        if sent:
+            next_send[g] = clock() + interval
+            log.info("Scheduled message sent")
+        else:
+            next_send.pop(g, None)
+    except FloodWaitError as exc:
+        flood_until = max(flood_until, clock() + exc.seconds + 1)
+        log.warning("Scheduled send paused for Telegram FloodWait (%ds)", exc.seconds)
+        await alert(g, f"FloodWait: Telegram ne {exc.seconds} sec rok diya")
+    except Exception as exc:
+        log.warning("Scheduled send failed: %s", type(exc).__name__)
+        await alert(g, f"{type(exc).__name__}: {exc}")
+
+
 async def sender_loop():
-    global next_send
-    while True:
-        try:
-            # Keep the cooldown even if a reconnect cancels this task mid-batch.
-            await asyncio.sleep(max(0, next_send - time.monotonic()))
-            s = await get_settings()
-            groups = get_groups(s)
-            message = s.get("message")
-
-            if s.get("enabled") and groups and message:
-                interval = max(s.get("interval_seconds") or 40, MIN_INTERVAL)
-                message, options = await prepare_message(message)
-                for g in groups:
-                    try:
-                        next_send = time.monotonic() + interval
-                        target = await client.get_entity(parse_target(g))
-                        await client.send_message(target, message, **options)
-                        print(f"sent -> {g}")
-                    except FloodWaitError as e:
-                        print(f"FloodWait {e.seconds}s ({g})")
-                        next_send = max(next_send, time.monotonic() + e.seconds + 1)
-                        await alert(g, f"FloodWait: Telegram ne {e.seconds} sec rok diya")
-                        await asyncio.sleep(e.seconds + 1)
-                    except Exception as e:
-                        # ek group fail ho to baaki chalte rahenge
-                        print(f"FAILED -> {g}: {e!r}")
-                        await alert(g, f"{type(e).__name__}: {e}")
-                    await asyncio.sleep(GROUP_GAP)
-
-                next_send = time.monotonic() + interval
-            else:
+    # One pending post per group. A busy group's cooldown never stalls another.
+    active = {}
+    try:
+        while True:
+            try:
+                generation = post_generation
+                settings = await get_settings()
+                message = settings.get("message")
+                due = [g for g in dict.fromkeys(get_groups(settings))
+                       if (g not in active or active[g].done())
+                       and clock() >= max(next_send.get(g, 0), flood_until)]
+                if due and settings.get("enabled") and message:
+                    interval = max(settings.get("interval_seconds") or 40, MIN_INTERVAL)
+                    body, options = await prepare_message(message)
+                    for g in due:
+                        if generation != post_generation or clock() < flood_until:
+                            break
+                        active[g] = asyncio.create_task(
+                            scheduled_post(g, body, options, interval, generation))
+                        await asyncio.sleep(GROUP_GAP)
                 await asyncio.sleep(5)
-        except Exception as e:
-            print("Loop error:", repr(e))
-            await asyncio.sleep(10)
+            except Exception:
+                log.exception("Sender loop error")
+                await asyncio.sleep(10)
+    finally:
+        for task in active.values():
+            task.cancel()
+        await asyncio.gather(*active.values(), return_exceptions=True)
 
 
 # ---------- Auto mute + Auto leave ----------
@@ -886,7 +1005,8 @@ async def supervise():
 
 
 async def main():
-    global client, http
+    global client, http, startup_ready_at
+    startup_ready_at = clock() + GROUP_COOLDOWN
     client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
     client.add_event_handler(commands, events.NewMessage(chats="me", outgoing=True))
     client.add_event_handler(on_join, events.ChatAction)
